@@ -112,7 +112,6 @@ function SingleMealFocus({
   onSelectMeal,
   onResetAuto,
   onViewTomorrowBreakfast,
-  onShowAllMeals,
   isViewingToday,
   fontScale,
   scheme,
@@ -160,7 +159,7 @@ function SingleMealFocus({
           <h2 className="text-3xl font-extrabold tracking-wide">{meta.label}</h2>
           <span className="inline-flex items-center gap-1.5 rounded-full bg-emerald-500/20 px-3 py-1 text-xs font-bold text-emerald-400">
             <span className="h-2 w-2 animate-pulse rounded-full bg-emerald-400" />
-            {manualMealKey ? "手动切换餐次" : nearestInfo.statusLabel}
+            {manualMealKey ? "已固定餐次" : nearestInfo.statusLabel}
           </span>
           <span
             className="tabular-nums rounded-full border px-3.5 py-1 text-sm font-bold"
@@ -203,15 +202,29 @@ function SingleMealFocus({
             );
           })}
 
-          {manualMealKey && (
-            <button
-              type="button"
-              onClick={onResetAuto}
-              className="rounded-lg border border-emerald-500/40 bg-emerald-500/15 px-3 py-1.5 text-xs font-bold text-emerald-400 hover:bg-emerald-500/25"
-            >
-              自动跟随当前餐
-            </button>
-          )}
+          <button
+            type="button"
+            aria-pressed={!manualMealKey}
+            onClick={() => {
+              if (manualMealKey) onResetAuto();
+            }}
+            className={`rounded-lg border px-3 py-1.5 text-xs font-bold transition-colors ${
+              !manualMealKey
+                ? "border-emerald-500/50 bg-emerald-500/20 text-emerald-400"
+                : "opacity-75 hover:opacity-100"
+            }`}
+            style={
+              !manualMealKey
+                ? undefined
+                : {
+                    borderColor: "var(--border-subtle)",
+                    backgroundColor: "var(--bg-card)",
+                    color: "var(--text-secondary)",
+                  }
+            }
+          >
+            {!manualMealKey ? "自动跟随:开" : "自动跟随:关"}
+          </button>
 
           {nearestInfo.isAfterDinner && isViewingToday && !manualMealKey && (
             <button
@@ -222,20 +235,6 @@ function SingleMealFocus({
               查看明日早餐 →
             </button>
           )}
-
-          <button
-            type="button"
-            onClick={onShowAllMeals}
-            className="inline-flex items-center gap-1.5 rounded-lg border px-3 py-1.5 text-xs font-semibold hover:opacity-80"
-            style={{
-              borderColor: "var(--border-subtle)",
-              backgroundColor: "var(--bg-card)",
-              color: "var(--text-primary)",
-            }}
-          >
-            <Columns3 className="h-3.5 w-3.5 text-sky-400" />
-            切换全天三餐
-          </button>
         </div>
       </header>
 
@@ -583,7 +582,6 @@ export default function ScreenPage() {
   }, [toggleFullscreen]);
 
   const tomorrowDate = useMemo(() => addDays(todayDate, 1), [todayDate]);
-  const dayAfterDate = useMemo(() => addDays(todayDate, 2), [todayDate]);
   const isViewingToday = selectedDate === todayDate;
   const nearestInfo = getNearestMealInfo(
     data?.config?.meal_time_windows,
@@ -595,7 +593,6 @@ export default function ScreenPage() {
 
   const handleSelectDate = (nextDate) => {
     setSelectedDate(nextDate);
-    setManualMealKey(null);
   };
 
   const clockStr = now.toLocaleTimeString("zh-CN", {
@@ -667,7 +664,6 @@ export default function ScreenPage() {
           {[
             { label: "今天", val: todayDate },
             { label: "明天", val: tomorrowDate },
-            { label: "后天", val: dayAfterDate },
           ].map((btn) => {
             const active = selectedDate === btn.val;
             return (
@@ -917,7 +913,6 @@ export default function ScreenPage() {
               setSelectedDate(tomorrowDate);
               setManualMealKey("breakfast");
             }}
-            onShowAllMeals={() => setDisplayMode("all_meals")}
             isViewingToday={isViewingToday}
             fontScale={fontScale}
             scheme={scheme}
