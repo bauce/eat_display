@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 from datetime import date, datetime
+from pathlib import Path
 
 import pytest
 from pydantic import ValidationError
 
+from backend.config import validate_table_name
 from backend.parser import (
     normalize_room_name,
     parse_room_sort_key,
@@ -146,3 +148,26 @@ def test_config_update_screen_display_mode_validation():
     assert ok2.screen_display_mode == "all_meals"
     with pytest.raises(ValidationError):
         ConfigUpdateRequest(screen_display_mode="invalid_mode")
+
+
+def test_source_table_name_validation():
+    assert validate_table_name("hq_wy_special_records") == "hq_wy_special_records"
+    assert validate_table_name("  custom_table_01 ") == "custom_table_01"
+    for bad in ("hq; DROP TABLE x", "hq-table", "`hq`", "db.table", ""):
+        with pytest.raises(ValueError):
+            validate_table_name(bad)
+
+
+def test_mysql_57_ddl_compatibility():
+    db_src = Path(__file__).resolve().parent.parent / "backend" / "db.py"
+    text = db_src.read_text(encoding="utf-8")
+    assert "DEFAULT (CURRENT_DATE)" not in text
+
+
+def test_config_update_system_enable_date_validation():
+    ok_date = ConfigUpdateRequest(system_enable_date="2026-12-09")
+    assert ok_date.system_enable_date == "2026-12-09"
+    ok_empty = ConfigUpdateRequest(system_enable_date="  ")
+    assert ok_empty.system_enable_date == ""
+    with pytest.raises(ValidationError):
+        ConfigUpdateRequest(system_enable_date="2026-99-99")

@@ -82,7 +82,19 @@ class ConfigUpdateRequest(BaseModel):
     screen_theme: str | None = Field(default=None, pattern="^(dark|light|system)$")
     screen_font_scale: float | None = Field(default=None, ge=0.75, le=1.6)
     screen_display_mode: str | None = Field(default=None, pattern="^(current_meal|all_meals)$")
+    system_enable_date: str | None = Field(default=None, max_length=20)
     meal_time_windows: dict[str, list[str]] | None = None
+
+    @field_validator("system_enable_date")
+    @classmethod
+    def validate_system_enable_date(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        cleaned = value.strip()
+        if cleaned == "":
+            return ""
+        date.fromisoformat(cleaned)
+        return cleaned
 
 
 class ChangePasswordRequest(BaseModel):

@@ -3,18 +3,20 @@
 from __future__ import annotations
 
 from datetime import date
+from typing import Any
 
 from fastapi import APIRouter, Query
 
 from backend import services
+from backend.db import check_databases_health
 
 router = APIRouter(prefix="/api", tags=["screen"])
 
 
 @router.get("/health")
-def health_check() -> dict[str, str]:
-    """Basic liveness endpoint."""
-    return {"status": "ok"}
+def health_check() -> dict[str, Any]:
+    """Liveness and dual-database connectivity check endpoint."""
+    return check_databases_health()
 
 
 @router.get("/screen")

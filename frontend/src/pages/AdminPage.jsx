@@ -40,6 +40,8 @@ export default function AdminPage() {
   const [roomQuery, setRoomQuery] = useState("");
   const [statusFilter, setStatusFilter] = useState("all");
   const [configState, setConfigState] = useState("all");
+  const [recurringFilter, setRecurringFilter] = useState("all");
+  const [roomsFilter, setRoomsFilter] = useState("all");
   const [recordsData, setRecordsData] = useState(null);
   const [recordsLoading, setRecordsLoading] = useState(false);
 
@@ -96,6 +98,7 @@ export default function AdminPage() {
         room: roomQuery.trim(),
         status: statusFilter,
         config_state: configState,
+        recurring: recurringFilter,
       });
       setRecordsData(res);
     } catch (err) {
@@ -103,7 +106,7 @@ export default function AdminPage() {
     } finally {
       setRecordsLoading(false);
     }
-  }, [days, startDate, endDate, roomQuery, statusFilter, configState, navigate]);
+  }, [days, startDate, endDate, roomQuery, statusFilter, configState, recurringFilter, navigate]);
 
   const loadRooms = useCallback(async () => {
     setRoomsLoading(true);
@@ -178,6 +181,7 @@ export default function AdminPage() {
         screen_theme: sysConfig.screen_theme,
         screen_font_scale: Number(sysConfig.screen_font_scale),
         screen_display_mode: sysConfig.screen_display_mode || "current_meal",
+        system_enable_date: sysConfig.system_enable_date_raw ?? sysConfig.system_enable_date ?? "",
         meal_time_windows: sysConfig.meal_time_windows,
       });
       setSysConfig(res.config);
@@ -338,7 +342,7 @@ export default function AdminPage() {
                   {
                     label: "当前查询结果",
                     val: recordsData.summary.total_in_range,
-                    sub: `原表累计 ${recordsData.summary.total_all_records} 条`,
+                    sub: `原表有效累计 ${recordsData.summary.total_all_records} 条`,
                   },
                   {
                     label: "已执行（已接收）",
@@ -348,17 +352,26 @@ export default function AdminPage() {
                   {
                     label: "待整理（已接收）",
                     val: recordsData.summary.unconfigured_status2_count,
-                    sub: "全表未写简写数",
+                    sub: "有效范围内未写简写",
                   },
                   {
                     label: "生效长期循环",
                     val: recordsData.summary.active_recurring_count,
-                    sub: "当前启用循环规则",
+                    sub: "点击筛选全部长期记录",
+                    onClick: () => {
+                      setStartDate("");
+                      setEndDate("");
+                      setDays(0);
+                      setRecurringFilter("recurring");
+                    },
                   },
                 ].map((card) => (
                   <div
                     key={card.label}
-                    className="rounded-xl border p-4"
+                    onClick={card.onClick}
+                    className={`rounded-xl border p-4 ${
+                      card.onClick ? "cursor-pointer transition-colors hover:border-sky-500/60" : ""
+                    }`}
                     style={{
                       borderColor: "var(--border-subtle)",
                       backgroundColor: "var(--bg-surface)",
@@ -516,6 +529,41 @@ export default function AdminPage() {
                 </select>
               </div>
 
+              <div>
+                <span className="mb-1 block text-xs font-medium" style={{ color: "var(--text-secondary)" }}>
+                  周期类型
+                </span>
+                <div
+                  role="group"
+                  aria-label="周期类型筛选"
+                  className="inline-flex overflow-hidden rounded-lg border"
+                  style={{
+                    borderColor: "var(--border-subtle)",
+                    backgroundColor: "var(--bg-card)",
+                  }}
+                >
+                  {[
+                    { id: "all", label: "全部" },
+                    { id: "recurring", label: "长期" },
+                  ].map((opt) => {
+                    const active = recurringFilter === opt.id;
+                    return (
+                      <button
+                        key={opt.id}
+                        type="button"
+                        aria-pressed={active}
+                        onClick={() => setRecurringFilter(opt.id)}
+                        className={`px-3 py-1.5 text-xs font-semibold transition-colors ${
+                          active ? "bg-sky-600 text-white" : "hover:opacity-80"
+                        }`}
+                      >
+                        {opt.label}
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+
               <div className="ml-auto">
                 <button
                   type="button"
@@ -533,6 +581,14 @@ export default function AdminPage() {
             </div>
 
             {/* Records Table */}
+            {recordsData?.filters?.system_enable_date && (
+              <div className="flex flex-wrap items-center justify-between gap-2 px-1 text-xs" style={{ color: "var(--text-secondary)" }}>
+                <span>
+                  已自动过滤 <strong className="text-sky-400">{recordsData.filters.system_enable_date}</strong> 之前的原表历史遗留数据（可在「系统配置与账号」调整启用时间）
+                </span>
+              </div>
+            )}
+
             {recordsLoading && !recordsData ? (
               <div className="py-12 text-center text-sm" style={{ color: "var(--text-secondary)" }}>
                 加载记录中...
@@ -773,22 +829,55 @@ export default function AdminPage() {
                     当人员离开后点击“清退房间（人走了）”，系统将自动停用该房间所有生效规则并在大屏移除（原表数据保持只读完整）。
                   </p>
                 </div>
-                <span className="text-xs font-semibold" style={{ color: "var(--text-secondary)" }}>
-                  共 {roomsData?.active_rooms?.length || 0} 个房间
-                </span>
+                <div className="flex flex-wrap items-center gap-3">
+                  <div
+                    role="group"
+                    aria-label="房间规则周期筛选"
+                    className="inline-flex overflow-hidden rounded-lg border"
+                    style={{
+                      borderColor: "var(--border-subtle)",
+                      backgroundColor: "var(--bg-card)",
+                    }}
+                  >
+                    {[
+                      { id: "all", label: "全部" },
+                      { id: "recurring", label: "长期" },
+                    ].map((opt) => {
+                      const active = roomsFilter === opt.id;
+                      return (
+                        <button
+                          key={opt.id}
+                          type="button"
+                          aria-pressed={active}
+                          onClick={() => setRoomsFilter(opt.id)}
+                          className={`px-3 py-1 text-xs font-semibold transition-colors ${
+                            active ? "bg-sky-600 text-white" : "hover:opacity-80"
+                          }`}
+                        >
+                          {opt.label}
+                        </button>
+                      );
+                    })}
+                  </div>
+                  <span className="text-xs font-semibold" style={{ color: "var(--text-secondary)" }}>
+                    共 {(roomsData?.active_rooms || []).filter((r) => roomsFilter !== "recurring" || r.recurring_count > 0).length} 个房间
+                  </span>
+                </div>
               </div>
 
               {roomsLoading && !roomsData ? (
                 <p className="py-8 text-center text-sm" style={{ color: "var(--text-secondary)" }}>
                   加载房间中...
                 </p>
-              ) : roomsData?.active_rooms?.length === 0 ? (
+              ) : (roomsData?.active_rooms || []).filter((r) => roomsFilter !== "recurring" || r.recurring_count > 0).length === 0 ? (
                 <p className="py-8 text-center text-sm" style={{ color: "var(--text-secondary)" }}>
-                  当前没有在用的特殊用餐房间
+                  当前没有符合条件的特殊用餐房间
                 </p>
               ) : (
                 <div className="grid grid-cols-1 gap-4 md:grid-cols-2">
-                  {roomsData?.active_rooms?.map((room) => (
+                  {(roomsData?.active_rooms || [])
+                    .filter((r) => roomsFilter !== "recurring" || r.recurring_count > 0)
+                    .map((room) => (
                     <div
                       key={room.room_name}
                       className="flex flex-col justify-between gap-3 rounded-xl border p-4"
@@ -1021,6 +1110,49 @@ export default function AdminPage() {
                     }}
                   />
                 </div>
+              </div>
+
+              <div>
+                <div className="mb-1 flex flex-wrap items-center justify-between gap-2">
+                  <label className="text-xs font-medium" style={{ color: "var(--text-secondary)" }}>
+                    系统启用时间（过滤此日期之前的原表遗留数据）
+                  </label>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setSysConfig({
+                        ...sysConfig,
+                        system_enable_date_raw: "",
+                        system_enable_date: sysConfig.system_default_enable_date,
+                      })
+                    }
+                    className="text-xs font-semibold text-sky-400 hover:underline"
+                  >
+                    恢复默认（部署前1周：{sysConfig.system_default_enable_date}）
+                  </button>
+                </div>
+                <input
+                  type="date"
+                  value={sysConfig.system_enable_date || ""}
+                  onChange={(e) => {
+                    const val = e.target.value;
+                    setSysConfig({
+                      ...sysConfig,
+                      system_enable_date_raw: val,
+                      system_enable_date: val || sysConfig.system_default_enable_date,
+                    });
+                  }}
+                  className="w-full rounded-lg border px-3 py-2 text-sm"
+                  style={{
+                    borderColor: "var(--border-subtle)",
+                    backgroundColor: "var(--bg-card)",
+                  }}
+                />
+                <p className="mt-1 text-xs" style={{ color: "var(--text-secondary)" }}>
+                  {sysConfig.system_enable_date_raw
+                    ? `当前已指定从 ${sysConfig.system_enable_date_raw} 起生效，此前原表旧记录不参与大屏和后台统计。`
+                    : `当前使用默认值（部署日 ${sysConfig.system_deployed_date} 的 1 周前，即 ${sysConfig.system_default_enable_date}），保存后生效。`}
+                </p>
               </div>
 
               <div className="space-y-2">

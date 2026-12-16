@@ -66,6 +66,7 @@ def list_records(
     room: str | None = Query(default=None),
     status_filter: str = Query(default="all", alias="status"),
     config_state: str = Query(default="all"),
+    recurring: str = Query(default="all"),
     include_cleared: bool = Query(default=False),
     admin: dict[str, Any] = Depends(require_admin_from_cookie),
 ) -> dict[str, Any]:
@@ -77,6 +78,7 @@ def list_records(
         room=room,
         status_filter=status_filter,
         config_state=config_state,
+        recurring=recurring,
         include_cleared=include_cleared,
     )
 

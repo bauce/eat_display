@@ -4,13 +4,14 @@ from __future__ import annotations
 
 import json
 from collections import defaultdict
-from datetime import date, datetime, timedelta
+from datetime import date, datetime, time, timedelta
 from typing import Any
 
 from fastapi import HTTPException, status
 
 from backend.auth import hash_password, verify_password
-from backend.db import db_cursor
+from backend.config import SOURCE_TABLE_NAME
+from backend.db import db_cursor, get_source_now, source_db_cursor
 from backend.parser import (
     normalize_room_name,
     parse_room_sort_key,
@@ -74,6 +75,28 @@ def _save_config_entry(cursor: Any, key: str, value: str) -> None:
     )
 
 
+def _resolve_enable_date(cfg: dict[str, str]) -> tuple[date, str, str, str]:
+    """Resolve effective legacy-cutoff date, raw override, default date, and deploy date."""
+    deployed_raw = (cfg.get("system_deployed_date") or "").strip()
+    try:
+        deployed_dt = date.fromisoformat(deployed_raw[:10]) if deployed_raw else date.today()
+    except ValueError:
+        deployed_dt = date.today()
+
+    default_enable = deployed_dt - timedelta(days=7)
+    enable_raw = (cfg.get("system_enable_date") or "").strip()
+    if enable_raw:
+        try:
+            effective = date.fromisoformat(enable_raw[:10])
+        except ValueError:
+            effective = default_enable
+            enable_raw = ""
+    else:
+        effective = default_enable
+
+    return effective, enable_raw, default_enable.isoformat(), deployed_dt.isoformat()
+
+
 def get_public_config() -> dict[str, Any]:
     """Return non-sensitive config values used by both the big screen and admin UI."""
     cfg = _load_all_config()
@@ -85,6 +108,7 @@ def get_public_config() -> dict[str, Any]:
             "lunch": ["10:00", "14:00"],
             "dinner": ["14:00", "21:00"],
         }
+    enable_dt, enable_raw, default_enable_iso, deployed_iso = _resolve_enable_date(cfg)
     return {
         "screen_title": cfg.get("screen_title", "特殊用餐信息展示大屏"),
         "meal_time_windows": windows,
@@ -95,6 +119,10 @@ def get_public_config() -> dict[str, Any]:
         "screen_theme": cfg.get("screen_theme", "dark"),
         "screen_font_scale": float(cfg.get("screen_font_scale", "1.0") or 1.0),
         "screen_display_mode": cfg.get("screen_display_mode", "current_meal"),
+        "system_enable_date": enable_dt.isoformat(),
+        "system_enable_date_raw": enable_raw,
+        "system_default_enable_date": default_enable_iso,
+        "system_deployed_date": deployed_iso,
     }
 
 
@@ -145,6 +173,9 @@ def get_screen_data(target_date: date) -> dict[str, Any]:
     """Compute the big-screen display payload for `target_date`."""
     public_cfg = get_public_config()
     show_unconfigured = public_cfg["show_unconfigured_on_screen"]
+    cutoff_dt = datetime.combine(
+        date.fromisoformat(public_cfg["system_enable_date"]), time.min
+    )
 
     with db_cursor() as cursor:
         cleared_map = _load_cleared_rooms_map(cursor)
@@ -152,17 +183,20 @@ def get_screen_data(target_date: date) -> dict[str, Any]:
         cursor.execute("SELECT * FROM `ext_info` ORDER BY `id` ASC")
         ext_rows = cursor.fetchall()
 
-        cursor.execute(
-            """
+    with source_db_cursor() as src_cursor:
+        src_cursor.execute(
+            f"""
             SELECT `id`, `ban_an_id`, `suggest`, `room_name`, `create_user_fullname`,
                    `dept_name`, `apply_date`, `status`, `execute_report`, `remarks`,
                    `create_time`, `modify_time`
-            FROM `hq_wy_special_records`
+            FROM `{SOURCE_TABLE_NAME}`
             WHERE `type` = 1 AND `delete_state` = 0 AND `status` = 2
+              AND (`create_time` >= %s OR `apply_date` >= %s)
             ORDER BY `id` DESC
-            """
+            """,
+            (cutoff_dt, cutoff_dt),
         )
-        received_records = cursor.fetchall()
+        received_records = src_cursor.fetchall()
 
     configured_record_ids = {
         int(row["record_id"]) for row in ext_rows if row.get("record_id") is not None
@@ -282,11 +316,14 @@ def list_admin_records(
     room: str | None = None,
     status_filter: str = "all",
     config_state: str = "all",
+    recurring: str = "all",
     include_cleared: bool = False,
 ) -> dict[str, Any]:
     """List special dining records from original table with their ext_info rules and summaries."""
     public_cfg = get_public_config()
     effective_days = public_cfg["default_admin_days"] if days is None else days
+    enable_date_iso = public_cfg["system_enable_date"]
+    cutoff_dt = datetime.combine(date.fromisoformat(enable_date_iso), time.min)
 
     if start_date is None and end_date is None and effective_days > 0:
         end_date = date.today()
@@ -297,17 +334,20 @@ def list_admin_records(
         cursor.execute("SELECT * FROM `ext_info` ORDER BY `id` ASC")
         ext_rows = cursor.fetchall()
 
-        cursor.execute(
-            """
+    with source_db_cursor() as src_cursor:
+        src_cursor.execute(
+            f"""
             SELECT `id`, `ban_an_id`, `suggest`, `room_name`, `create_user_fullname`,
                    `dept_name`, `apply_date`, `approver`, `approved_time`, `commit_time`,
                    `status`, `execute_report`, `remarks`, `create_time`, `modify_time`
-            FROM `hq_wy_special_records`
+            FROM `{SOURCE_TABLE_NAME}`
             WHERE `type` = 1 AND `delete_state` = 0
+              AND (`create_time` >= %s OR `apply_date` >= %s)
             ORDER BY `create_time` DESC, `id` DESC
-            """
+            """,
+            (cutoff_dt, cutoff_dt),
         )
-        all_records = cursor.fetchall()
+        all_records = src_cursor.fetchall()
 
     rules_by_record: dict[int, list[dict[str, Any]]] = defaultdict(list)
     manual_rules: list[dict[str, Any]] = []
@@ -378,6 +418,16 @@ def list_admin_records(
         if config_state == "unconfigured" and is_configured:
             continue
 
+        if is_configured:
+            has_recurring = any(r["is_recurring"] for r in rec_rules)
+        else:
+            base_dt = rec.get("apply_date") or rec.get("create_time")
+            drafts = parse_suggest_rules(rec.get("suggest"), base_dt)
+            has_recurring = any(int(d.get("is_recurring", 0)) == 1 for d in drafts)
+
+        if recurring == "recurring" and not has_recurring:
+            continue
+
         if rec_status == 2:
             status_2_count += 1
         elif rec_status == 1:
@@ -400,16 +450,24 @@ def list_admin_records(
                 "remarks": rec.get("remarks"),
                 "create_time": _fmt_dt(rec.get("create_time")),
                 "is_configured": is_configured,
+                "has_recurring": has_recurring,
                 "is_cleared": is_cleared,
                 "rules": rec_rules,
             }
         )
+
+    filtered_manual_rules = (
+        [r for r in manual_rules if r["is_recurring"]]
+        if recurring == "recurring"
+        else manual_rules
+    )
 
     return {
         "filters": {
             "days": effective_days,
             "start_date": start_date.isoformat() if start_date else None,
             "end_date": end_date.isoformat() if end_date else None,
+            "system_enable_date": enable_date_iso,
         },
         "summary": {
             "total_in_range": len(filtered_items),
@@ -420,22 +478,22 @@ def list_admin_records(
             "total_all_records": len(all_records),
         },
         "records": filtered_items,
-        "manual_rules": manual_rules,
+        "manual_rules": filtered_manual_rules,
     }
 
 
 def preview_parse_record(record_id: int) -> dict[str, Any]:
     """Run offline parser on an original record's `suggest` to generate rule drafts."""
-    with db_cursor() as cursor:
-        cursor.execute(
-            """
+    with source_db_cursor() as src_cursor:
+        src_cursor.execute(
+            f"""
             SELECT `id`, `room_name`, `suggest`, `apply_date`, `create_time`, `status`
-            FROM `hq_wy_special_records`
+            FROM `{SOURCE_TABLE_NAME}`
             WHERE `id` = %s AND `type` = 1 AND `delete_state` = 0
             """,
             (record_id,),
         )
-        rec = cursor.fetchone()
+        rec = src_cursor.fetchone()
     if not rec:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="原记录不存在")
 
@@ -484,14 +542,15 @@ def save_record_rules(
     for rule in rules:
         _validate_rule_meals_and_dates(rule)
 
-    with db_cursor(commit=True) as cursor:
-        cursor.execute(
-            "SELECT `id` FROM `hq_wy_special_records` WHERE `id` = %s AND `type` = 1 AND `delete_state` = 0",
+    with source_db_cursor() as src_cursor:
+        src_cursor.execute(
+            f"SELECT `id` FROM `{SOURCE_TABLE_NAME}` WHERE `id` = %s AND `type` = 1 AND `delete_state` = 0",
             (record_id,),
         )
-        if not cursor.fetchone():
+        if not src_cursor.fetchone():
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="原记录不存在")
 
+    with db_cursor(commit=True) as cursor:
         cursor.execute("SELECT `id` FROM `ext_info` WHERE `record_id` = %s", (record_id,))
         existing_ids = {int(r["id"]) for r in cursor.fetchall()}
 
@@ -665,19 +724,28 @@ def delete_rule(rule_id: int) -> None:
 
 def list_rooms() -> dict[str, Any]:
     """List active rooms (with enabled rules or unconfigured status=2 records) and cleared rooms."""
+    public_cfg = get_public_config()
+    cutoff_dt = datetime.combine(
+        date.fromisoformat(public_cfg["system_enable_date"]), time.min
+    )
+
     with db_cursor() as cursor:
         cleared_map = _load_cleared_rooms_map(cursor)
         cursor.execute("SELECT * FROM `ext_info` ORDER BY `id` ASC")
         ext_rows = cursor.fetchall()
-        cursor.execute(
-            """
+
+    with source_db_cursor() as src_cursor:
+        src_cursor.execute(
+            f"""
             SELECT `id`, `room_name`, `suggest`, `apply_date`, `create_time`, `status`
-            FROM `hq_wy_special_records`
+            FROM `{SOURCE_TABLE_NAME}`
             WHERE `type` = 1 AND `delete_state` = 0 AND `status` = 2
+              AND (`create_time` >= %s OR `apply_date` >= %s)
             ORDER BY `id` DESC
-            """
+            """,
+            (cutoff_dt, cutoff_dt),
         )
-        received_records = cursor.fetchall()
+        received_records = src_cursor.fetchall()
 
     configured_ids = {int(r["record_id"]) for r in ext_rows if r.get("record_id") is not None}
     active_by_room: dict[str, dict[str, Any]] = {}
@@ -744,7 +812,7 @@ def clear_room(room_name: str, remark: str | None, admin_username: str) -> dict[
     if not room_norm:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="房间号无效")
 
-    now_dt = datetime.now().replace(microsecond=0)
+    now_dt = get_source_now()
     with db_cursor(commit=True) as cursor:
         cursor.execute(
             """
@@ -826,6 +894,8 @@ def update_system_config(payload: ConfigUpdateRequest) -> dict[str, Any]:
             _save_config_entry(cursor, "screen_font_scale", str(payload.screen_font_scale))
         if payload.screen_display_mode is not None:
             _save_config_entry(cursor, "screen_display_mode", payload.screen_display_mode)
+        if payload.system_enable_date is not None:
+            _save_config_entry(cursor, "system_enable_date", payload.system_enable_date)
         if payload.meal_time_windows is not None:
             _save_config_entry(
                 cursor,

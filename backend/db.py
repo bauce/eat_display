@@ -5,13 +5,29 @@ from __future__ import annotations
 import json
 import secrets
 from contextlib import contextmanager
-from typing import Iterator
+from datetime import date, datetime
+from typing import Any, Iterator
 
 import pymysql
 from pymysql.cursors import DictCursor
 
 from backend.auth import hash_password
-from backend.config import DB_CHARSET, DB_HOST, DB_NAME, DB_PASS, DB_PORT, DB_USER
+from backend.config import (
+    DB_CHARSET,
+    DB_HOST,
+    DB_NAME,
+    DB_PASS,
+    DB_PORT,
+    DB_USER,
+    IS_SEPARATE_SOURCE_DB,
+    SOURCE_DB_CHARSET,
+    SOURCE_DB_HOST,
+    SOURCE_DB_NAME,
+    SOURCE_DB_PASS,
+    SOURCE_DB_PORT,
+    SOURCE_DB_USER,
+    SOURCE_TABLE_NAME,
+)
 
 _CREATE_EXT_INFO_SQL = """
 CREATE TABLE `ext_info` (
@@ -60,7 +76,7 @@ CREATE TABLE IF NOT EXISTS `ext_config` (
 
 
 def get_connection() -> pymysql.connections.Connection:
-    """Open a new PyMySQL connection using .env database settings."""
+    """Open a read-write PyMySQL connection to the app database (ext_* tables)."""
     return pymysql.connect(
         host=DB_HOST,
         port=DB_PORT,
@@ -78,7 +94,7 @@ def get_connection() -> pymysql.connections.Connection:
 
 @contextmanager
 def db_cursor(commit: bool = False) -> Iterator[DictCursor]:
-    """Context manager yielding a DictCursor and managing transaction commit/rollback."""
+    """Context manager yielding a DictCursor on the app DB with commit/rollback handling."""
     conn = get_connection()
     try:
         with conn.cursor() as cursor:
@@ -90,6 +106,81 @@ def db_cursor(commit: bool = False) -> Iterator[DictCursor]:
         raise
     finally:
         conn.close()
+
+
+def get_source_connection() -> pymysql.connections.Connection:
+    """Open a read-only PyMySQL connection to the source database (MySQL 5.7+ / MariaDB)."""
+    conn = pymysql.connect(
+        host=SOURCE_DB_HOST,
+        port=SOURCE_DB_PORT,
+        user=SOURCE_DB_USER,
+        password=SOURCE_DB_PASS,
+        database=SOURCE_DB_NAME,
+        charset=SOURCE_DB_CHARSET,
+        cursorclass=DictCursor,
+        autocommit=True,
+        connect_timeout=5,
+        read_timeout=15,
+    )
+    with conn.cursor() as cursor:
+        cursor.execute("SET SESSION TRANSACTION READ ONLY")
+    return conn
+
+
+@contextmanager
+def source_db_cursor() -> Iterator[DictCursor]:
+    """Context manager yielding a read-only DictCursor on the source business database."""
+    conn = get_source_connection()
+    try:
+        with conn.cursor() as cursor:
+            yield cursor
+    finally:
+        conn.close()
+
+
+def get_source_now() -> datetime:
+    """Fetch current timestamp from the source DB server to avoid cross-host clock drift."""
+    try:
+        with source_db_cursor() as cursor:
+            cursor.execute("SELECT NOW() AS now_dt")
+            row = cursor.fetchone()
+            if row and isinstance(row.get("now_dt"), datetime):
+                return row["now_dt"].replace(microsecond=0)
+    except Exception:
+        pass
+    return datetime.now().replace(microsecond=0)
+
+
+def check_databases_health() -> dict[str, Any]:
+    """Check connectivity to both the app DB and the read-only source DB."""
+    app_info: dict[str, Any] = {"ok": False}
+    src_info: dict[str, Any] = {"ok": False}
+
+    try:
+        with db_cursor() as cursor:
+            cursor.execute("SELECT VERSION() AS ver")
+            row = cursor.fetchone()
+            app_info = {"ok": True, "version": row["ver"] if row else None}
+    except Exception as exc:
+        app_info = {"ok": False, "error": type(exc).__name__}
+
+    try:
+        with source_db_cursor() as cursor:
+            cursor.execute("SELECT VERSION() AS ver")
+            row = cursor.fetchone()
+            cursor.execute(f"SELECT 1 AS ok FROM `{SOURCE_TABLE_NAME}` LIMIT 1")
+            cursor.fetchone()
+            src_info = {"ok": True, "version": row["ver"] if row else None}
+    except Exception as exc:
+        src_info = {"ok": False, "error": type(exc).__name__}
+
+    overall = "ok" if (app_info["ok"] and src_info["ok"]) else "degraded"
+    return {
+        "status": overall,
+        "separate_source_db": IS_SEPARATE_SOURCE_DB,
+        "app_db": app_info,
+        "source_db": src_info,
+    }
 
 
 def _migrate_ext_info(cursor: DictCursor) -> None:
@@ -127,7 +218,7 @@ def _migrate_ext_info(cursor: DictCursor) -> None:
                   ADD COLUMN `meal_dinner` TINYINT(1) NOT NULL DEFAULT 0 AFTER `meal_lunch`,
                   ADD COLUMN `is_recurring` TINYINT(1) NOT NULL DEFAULT 0 AFTER `meal_dinner`,
                   ADD COLUMN `recur_weekdays` VARCHAR(20) NULL DEFAULT NULL AFTER `is_recurring`,
-                  ADD COLUMN `start_date` DATE NOT NULL DEFAULT (CURRENT_DATE) AFTER `recur_weekdays`,
+                  ADD COLUMN `start_date` DATE NULL DEFAULT NULL AFTER `recur_weekdays`,
                   ADD COLUMN `end_date` DATE NULL DEFAULT NULL AFTER `start_date`,
                   ADD COLUMN `is_enabled` TINYINT(1) NOT NULL DEFAULT 1 AFTER `end_date`,
                   ADD COLUMN `updated_by` VARCHAR(50) NULL DEFAULT NULL AFTER `is_enabled`,
@@ -138,6 +229,8 @@ def _migrate_ext_info(cursor: DictCursor) -> None:
                   ADD KEY `idx_date_range` (`is_enabled`, `start_date`, `end_date`)
                 """
             )
+            cursor.execute("UPDATE `ext_info` SET `start_date` = CURDATE() WHERE `start_date` IS NULL")
+            cursor.execute("ALTER TABLE `ext_info` MODIFY COLUMN `start_date` DATE NOT NULL")
 
 
 def _seed_default_config(cursor: DictCursor) -> None:
@@ -181,6 +274,16 @@ def _seed_default_config(cursor: DictCursor) -> None:
             "screen_display_mode",
             "current_meal",
             "大屏默认展示模式（current_meal仅当前最近一餐 / all_meals三餐全览）",
+        ),
+        (
+            "system_deployed_date",
+            date.today().isoformat(),
+            "系统首次部署日期（YYYY-MM-DD），用于计算默认启用时间",
+        ),
+        (
+            "system_enable_date",
+            "",
+            "系统启用日期（YYYY-MM-DD），过滤此日期前的原表遗留数据；留空默认部署前7天",
         ),
     ]
 
