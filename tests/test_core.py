@@ -2,13 +2,15 @@
 
 from __future__ import annotations
 
+import sqlite3
 from datetime import date, datetime
 from pathlib import Path
 
 import pytest
 from pydantic import ValidationError
 
-from backend.config import validate_table_name
+from backend.config import validate_app_db_type, validate_table_name
+from backend.db import SQLiteCursorAdapter
 from backend.parser import (
     normalize_room_name,
     parse_room_sort_key,
@@ -16,6 +18,7 @@ from backend.parser import (
     rule_matches_date,
 )
 from backend.schemas import ConfigUpdateRequest
+from backend.services import _parse_dt
 
 
 def test_room_sorting_abc_then_numeric():
@@ -171,3 +174,33 @@ def test_config_update_system_enable_date_validation():
     assert ok_empty.system_enable_date == ""
     with pytest.raises(ValidationError):
         ConfigUpdateRequest(system_enable_date="2026-99-99")
+
+
+def test_app_db_type_validation():
+    assert validate_app_db_type("mysql") == "mysql"
+    assert validate_app_db_type("SQLITE") == "sqlite"
+    with pytest.raises(ValueError):
+        validate_app_db_type("postgres")
+
+
+def test_parse_dt_and_sqlite_cursor_adapter():
+    dt = datetime(2026, 12, 20, 12, 30, 45)
+    assert _parse_dt(dt) == dt
+    assert _parse_dt("2026-12-20 12:30:45") == dt
+    assert _parse_dt("2026-12-20T12:30:45Z") == dt
+    assert _parse_dt("2026-12-20") == datetime(2026, 12, 20, 0, 0, 0)
+    assert _parse_dt(None) is None
+
+    conn = sqlite3.connect(":memory:")
+    conn.row_factory = sqlite3.Row
+    cur = SQLiteCursorAdapter(conn.cursor())
+    cur.execute("CREATE TABLE t (id INTEGER PRIMARY KEY AUTOINCREMENT, d TEXT, ts TEXT, flag INTEGER)")
+    cur.execute(
+        "INSERT INTO t (d, ts, flag) VALUES (%s, %s, %s)",
+        (date(2026, 12, 20), dt, True),
+    )
+    assert cur.lastrowid == 1
+    cur.execute("SELECT * FROM t WHERE id = %s", (1,))
+    row = cur.fetchone()
+    assert row == {"id": 1, "d": "2026-12-20", "ts": "2026-12-20 12:30:45", "flag": 1}
+    conn.close()

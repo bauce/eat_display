@@ -9,6 +9,10 @@ frontend/node_modules/
 frontend/dist/
 release/
 wheelhouse/
+data/
+*.db
+*.db-wal
+*.db-shm
 scripts/
 tests/
 .git/

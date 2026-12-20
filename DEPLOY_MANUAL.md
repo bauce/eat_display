@@ -27,10 +27,9 @@
 
 - **服务形态**：FastAPI 单体服务，同时提供 `/api/*` 接口与 `/`、`/*` 前端页面（只需开 **1 个端口**，默认 `8000`）。
 - **原业务数据库（只读源库）**：兼容 **MySQL 5.7.26+** 及 MariaDB；应用只执行 `SELECT`，在会话层锁定 `SET SESSION TRANSACTION READ ONLY`，绝不改写原表。
-- **应用自有数据库（读写扩展库）**：兼容 **MariaDB 10.x+** 及 **MySQL 5.7.26+**；启动时会自动幂等创建并维护三张扩展表：
-  - `ext_info`（简写、餐次、日期与循环规则）
-  - `ext_room_status`（离房清退时间记录）
-  - `ext_config`（系统配置与管理员账号，自动初始化默认账号 `admin` / `admin123`）
+- **应用自有数据库（读写扩展库）**：支持以下任意一种模式，启动时自动幂等创建并维护三张扩展表（`ext_info`、`ext_room_status`、`ext_config`），自动初始化默认账号 `admin` / `admin123`：
+  - **SQLite 单文件模式（`APP_DB_TYPE=sqlite`，免装本地数据库）**：扩展表直接存储在本地 `./data/eat_display.db`，最适合内网 Windows 服务器不让装 MySQL/MariaDB 的场景；
+  - **MySQL / MariaDB 模式（`APP_DB_TYPE=mysql`，默认）**：兼容 **MariaDB 10.x+** 及 **MySQL 5.7.26+**（可独立建库，也可与原表同库）。
 
 ---
 
@@ -46,41 +45,52 @@ GRANT SELECT ON `原业务库名`.`hq_wy_special_records` TO 'eat_readonly'@'%';
 FLUSH PRIVILEGES;
 ```
 
-### 2. 应用自有库（独立库或同库）建库与授权
+### 2. 应用自有库（三种模式任选其一）
 
-若扩展表存放在独立数据库（如 `eat_display`）：
+- **模式 A（推荐给无本地数据库权限的 Windows 服务器）：SQLite 本地文件**
+  **无需安装 MySQL/MariaDB，也无需执行建库 SQL**。只需在 `.env` 中设置：
+  ```env
+  APP_DB_TYPE=sqlite
+  SQLITE_PATH=./data/eat_display.db
+  ```
+  程序首次启动会自动创建 `data\eat_display.db` 及三张扩展表。日常备份或版本升级覆盖时，**保留 `data\` 目录（含 `.db` / `.db-wal` / `.db-shm`）即可保留全部简写、规则、清退记录与管理员密码**。
 
-```sql
-CREATE DATABASE IF NOT EXISTS `eat_display`
-  DEFAULT CHARACTER SET utf8mb4
-  COLLATE utf8mb4_general_ci;
+- **模式 B：独立 MySQL / MariaDB 扩展库（双库分离）**
+  若扩展表存放在独立数据库（如 `eat_display`）：
+  ```sql
+  CREATE DATABASE IF NOT EXISTS `eat_display`
+    DEFAULT CHARACTER SET utf8mb4
+    COLLATE utf8mb4_general_ci;
 
-CREATE USER IF NOT EXISTS 'eat_app'@'%' IDENTIFIED BY '应用库密码';
-GRANT ALL PRIVILEGES ON `eat_display`.* TO 'eat_app'@'%';
-FLUSH PRIVILEGES;
-```
+  CREATE USER IF NOT EXISTS 'eat_app'@'%' IDENTIFIED BY '应用库密码';
+  GRANT ALL PRIVILEGES ON `eat_display`.* TO 'eat_app'@'%';
+  FLUSH PRIVILEGES;
+  ```
 
-> 若扩展表与原表放在**同一个库**中，只需配置 `DB_*` 一组读写账号，将 `SOURCE_DB_*` 留空即可自动复用。
+- **模式 C：与原表同库（单库合用）**
+  只需保持 `APP_DB_TYPE=mysql`，填写 `DB_*` 一组读写账号，将 `SOURCE_DB_*` 留空即可自动复用。
 
 ### 3. 环境变量（`.env`）配置对照
 
-| 变量名 | 含义 | 双库分离示例 | 单库合用示例 |
-| :--- | :--- | :--- | :--- |
-| `DB_HOST` | 应用读写库地址 | `127.0.0.1` 或容器服务名 | `127.0.0.1` |
-| `DB_PORT` | 应用库端口 | `3306` | `3306` |
-| `DB_NAME` | 应用库名 | `eat_display` | `eat_man` |
-| `DB_USER` | 应用库用户名 | `eat_app` | `root` |
-| `DB_PASS` | 应用库密码 | `应用库密码` | `数据库密码` |
-| `DB_CHARSET` | 应用库字符集 | `utf8mb4` | `utf8mb4` |
-| `SOURCE_DB_HOST` | 原业务只读库地址 | `192.168.10.50` | *(留空)* |
-| `SOURCE_DB_PORT` | 原业务库端口 | `3306` | *(留空)* |
-| `SOURCE_DB_NAME` | 原业务库名 | `原业务库名` | *(留空)* |
-| `SOURCE_DB_USER` | 原业务只读账号 | `eat_readonly` | *(留空)* |
-| `SOURCE_DB_PASS` | 原业务只读密码 | `只读密码` | *(留空)* |
-| `SOURCE_DB_CHARSET` | 原业务库连接字符集 | `utf8mb4` | `utf8mb4` |
-| `SOURCE_TABLE_NAME` | 原表表名 | `hq_wy_special_records` | `hq_wy_special_records` |
-| `APP_PORT` | Web 服务监听端口 | `8000` | `8000` |
-| `TZ` | 时区（重要） | `Asia/Shanghai` | `Asia/Shanghai` |
+| 变量名 | 含义 | 模式 A：SQLite + 源库只读 | 模式 B：双 MySQL 库分离 | 模式 C：单库合用 |
+| :--- | :--- | :--- | :--- | :--- |
+| `APP_DB_TYPE` | 扩展库类型 | `sqlite` | `mysql` | `mysql` |
+| `SQLITE_PATH` | SQLite 文件路径 | `./data/eat_display.db` | *(忽略)* | *(忽略)* |
+| `DB_HOST` | 应用 MySQL 地址 | *(忽略)* | `127.0.0.1` 或容器服务名 | `127.0.0.1` |
+| `DB_PORT` | 应用库端口 | *(忽略)* | `3306` | `3306` |
+| `DB_NAME` | 应用库名 | *(忽略)* | `eat_display` | `eat_man` |
+| `DB_USER` | 应用库用户名 | *(忽略)* | `eat_app` | `root` |
+| `DB_PASS` | 应用库密码 | *(忽略)* | `应用库密码` | `数据库密码` |
+| `DB_CHARSET` | 应用库字符集 | *(忽略)* | `utf8mb4` | `utf8mb4` |
+| `SOURCE_DB_HOST` | 原业务只读库地址 | `192.168.10.50` | `192.168.10.50` | *(留空)* |
+| `SOURCE_DB_PORT` | 原业务库端口 | `3306` | `3306` | *(留空)* |
+| `SOURCE_DB_NAME` | 原业务库名 | `原业务库名` | `原业务库名` | *(留空)* |
+| `SOURCE_DB_USER` | 原业务只读账号 | `eat_readonly` | `eat_readonly` | *(留空)* |
+| `SOURCE_DB_PASS` | 原业务只读密码 | `只读密码` | `只读密码` | *(留空)* |
+| `SOURCE_DB_CHARSET` | 原业务库连接字符集 | `utf8mb4` | `utf8mb4` | `utf8mb4` |
+| `SOURCE_TABLE_NAME` | 原表表名 | `hq_wy_special_records` | `hq_wy_special_records` | `hq_wy_special_records` |
+| `APP_PORT` | Web 服务监听端口 | `8000` | `8000` | `8000` |
+| `TZ` | 时区（重要） | `Asia/Shanghai` | `Asia/Shanghai` | `Asia/Shanghai` |
 
 ---
 
@@ -94,7 +104,8 @@ FLUSH PRIVILEGES;
    - **Provider**：绑定 Git 仓库和分支（如 `main`）。
    - **Build Type**：选择 **Dockerfile**，Docker File Path 保持 `Dockerfile`，Docker Context Path 保持 `.`。
 4. **填写环境变量（Environment）**：
-   - 将第三节表格中的 `DB_*`、`SOURCE_DB_*`、`APP_PORT=8000`、`TZ=Asia/Shanghai` 填入并点击 **Save**。
+   - 将第三节表格中的 `APP_DB_TYPE`、`DB_*` / `SQLITE_PATH`、`SOURCE_DB_*`、`APP_PORT=8000`、`TZ=Asia/Shanghai` 填入并点击 **Save**。
+   - **SQLite 持久化提示**：如果在 Docker/Dokploy 中使用 `APP_DB_TYPE=sqlite`，**务必在 Dokploy 的 Mounts/Volumes 页面添加持久化挂载**（例如将宿主机或命名卷挂载到容器 `/app/data`），否则重新部署容器后 SQLite 数据会丢失。
    - **数据库地址注意**：如果数据库装在宿主机而非 Dokploy 容器内，容器内 `DB_HOST` / `SOURCE_DB_HOST` **不要填 `127.0.0.1`**，请填宿主机局域网 IP 或 Docker 网桥地址（通常 `172.17.0.1`），并放行 3306 端口。
 5. **绑定域名与端口（Domains）**：
    - 添加域名或 IP 映射，务必将 **Container Port** 改为 **`8000`**（切勿保留默认的 `3000`，否则会报 `502 Bad Gateway`）。
@@ -255,10 +266,11 @@ sudo systemctl enable --now eat-display
 {
   "status": "ok",
   "separate_source_db": true,
-  "app_db": { "ok": true, "version": "13.1.2-MariaDB" },
+  "app_db": { "ok": true, "engine": "sqlite", "version": "3.49.1", "path": ".../data/eat_display.db" },
   "source_db": { "ok": true, "version": "5.7.26" }
 }
 ```
+*(若使用 MySQL/MariaDB 扩展库，`app_db.engine` 会显示 `"mysql"`。)*
 
 - 如果 `"status": "degraded"`，直接看是 `app_db` 还是 `source_db` 返回了 `"ok": false`，可精准判断问题出在应用库还是原业务库。
 

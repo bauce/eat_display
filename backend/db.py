@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import secrets
+import sqlite3
 from contextlib import contextmanager
 from datetime import date, datetime
 from typing import Any, Iterator
@@ -13,6 +14,7 @@ from pymysql.cursors import DictCursor
 
 from backend.auth import hash_password
 from backend.config import (
+    APP_DB_TYPE,
     DB_CHARSET,
     DB_HOST,
     DB_NAME,
@@ -27,6 +29,7 @@ from backend.config import (
     SOURCE_DB_PORT,
     SOURCE_DB_USER,
     SOURCE_TABLE_NAME,
+    SQLITE_PATH,
 )
 
 _CREATE_EXT_INFO_SQL = """
@@ -75,8 +78,102 @@ CREATE TABLE IF NOT EXISTS `ext_config` (
 """
 
 
+_SQLITE_INIT_STATEMENTS = (
+    """
+    CREATE TABLE IF NOT EXISTS `ext_info` (
+      `id` INTEGER PRIMARY KEY AUTOINCREMENT,
+      `record_id` INTEGER NULL DEFAULT NULL,
+      `room_name` TEXT NOT NULL,
+      `eat_brief` TEXT NOT NULL,
+      `meal_breakfast` INTEGER NOT NULL DEFAULT 0,
+      `meal_lunch` INTEGER NOT NULL DEFAULT 0,
+      `meal_dinner` INTEGER NOT NULL DEFAULT 0,
+      `is_recurring` INTEGER NOT NULL DEFAULT 0,
+      `recur_weekdays` TEXT NULL DEFAULT NULL,
+      `start_date` TEXT NOT NULL,
+      `end_date` TEXT NULL DEFAULT NULL,
+      `is_enabled` INTEGER NOT NULL DEFAULT 1,
+      `updated_by` TEXT NULL DEFAULT NULL,
+      `create_time` TEXT NOT NULL DEFAULT (datetime('now', 'localtime')),
+      `modify_time` TEXT NOT NULL DEFAULT (datetime('now', 'localtime'))
+    )
+    """,
+    "CREATE INDEX IF NOT EXISTS `idx_ext_info_record_id` ON `ext_info` (`record_id`)",
+    "CREATE INDEX IF NOT EXISTS `idx_ext_info_room_enabled` ON `ext_info` (`room_name`, `is_enabled`)",
+    "CREATE INDEX IF NOT EXISTS `idx_ext_info_date_range` ON `ext_info` (`is_enabled`, `start_date`, `end_date`)",
+    """
+    CREATE TABLE IF NOT EXISTS `ext_room_status` (
+      `room_name` TEXT PRIMARY KEY,
+      `cleared_at` TEXT NOT NULL,
+      `cleared_by` TEXT NULL DEFAULT NULL,
+      `remark` TEXT NULL DEFAULT NULL,
+      `modify_time` TEXT NOT NULL DEFAULT (datetime('now', 'localtime'))
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS `ext_config` (
+      `config_key` TEXT PRIMARY KEY,
+      `config_value` TEXT NOT NULL,
+      `description` TEXT NULL DEFAULT NULL,
+      `modify_time` TEXT NOT NULL DEFAULT (datetime('now', 'localtime'))
+    )
+    """,
+)
+
+
+def _adapt_sqlite_param(value: Any) -> Any:
+    if isinstance(value, datetime):
+        return value.strftime("%Y-%m-%d %H:%M:%S")
+    if isinstance(value, date):
+        return value.isoformat()
+    if isinstance(value, bool):
+        return int(value)
+    return value
+
+
+class SQLiteCursorAdapter:
+    """Thin adapter exposing PyMySQL DictCursor-compatible methods over sqlite3.Cursor."""
+
+    def __init__(self, cursor: sqlite3.Cursor) -> None:
+        self._cursor = cursor
+
+    def execute(self, sql: str, params: tuple[Any, ...] | list[Any] | None = None) -> SQLiteCursorAdapter:
+        adapted_sql = sql.replace("%s", "?")
+        if params is None:
+            self._cursor.execute(adapted_sql)
+        else:
+            adapted_params = tuple(_adapt_sqlite_param(p) for p in params)
+            self._cursor.execute(adapted_sql, adapted_params)
+        return self
+
+    def fetchone(self) -> dict[str, Any] | None:
+        row = self._cursor.fetchone()
+        return dict(row) if row is not None else None
+
+    def fetchall(self) -> list[dict[str, Any]]:
+        return [dict(row) for row in self._cursor.fetchall()]
+
+    @property
+    def rowcount(self) -> int:
+        return self._cursor.rowcount
+
+    @property
+    def lastrowid(self) -> int | None:
+        return self._cursor.lastrowid
+
+
+def get_sqlite_connection() -> sqlite3.Connection:
+    """Open a local SQLite connection for app extension tables with WAL mode enabled."""
+    SQLITE_PATH.parent.mkdir(parents=True, exist_ok=True)
+    conn = sqlite3.connect(str(SQLITE_PATH), timeout=15)
+    conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA journal_mode=WAL")
+    conn.execute("PRAGMA busy_timeout=5000")
+    return conn
+
+
 def get_connection() -> pymysql.connections.Connection:
-    """Open a read-write PyMySQL connection to the app database (ext_* tables)."""
+    """Open a read-write PyMySQL connection to the MySQL/MariaDB app database."""
     return pymysql.connect(
         host=DB_HOST,
         port=DB_PORT,
@@ -93,8 +190,25 @@ def get_connection() -> pymysql.connections.Connection:
 
 
 @contextmanager
-def db_cursor(commit: bool = False) -> Iterator[DictCursor]:
-    """Context manager yielding a DictCursor on the app DB with commit/rollback handling."""
+def db_cursor(commit: bool = False) -> Iterator[Any]:
+    """Context manager yielding a DictCursor-like object for the configured app DB."""
+    if APP_DB_TYPE == "sqlite":
+        conn = get_sqlite_connection()
+        try:
+            raw_cursor = conn.cursor()
+            try:
+                yield SQLiteCursorAdapter(raw_cursor)
+            finally:
+                raw_cursor.close()
+            if commit:
+                conn.commit()
+        except Exception:
+            conn.rollback()
+            raise
+        finally:
+            conn.close()
+        return
+
     conn = get_connection()
     try:
         with conn.cursor() as cursor:
@@ -158,11 +272,25 @@ def check_databases_health() -> dict[str, Any]:
 
     try:
         with db_cursor() as cursor:
-            cursor.execute("SELECT VERSION() AS ver")
-            row = cursor.fetchone()
-            app_info = {"ok": True, "version": row["ver"] if row else None}
+            if APP_DB_TYPE == "sqlite":
+                cursor.execute("SELECT sqlite_version() AS ver")
+                row = cursor.fetchone()
+                app_info = {
+                    "ok": True,
+                    "engine": "sqlite",
+                    "version": row["ver"] if row else None,
+                    "path": str(SQLITE_PATH),
+                }
+            else:
+                cursor.execute("SELECT VERSION() AS ver")
+                row = cursor.fetchone()
+                app_info = {
+                    "ok": True,
+                    "engine": "mysql",
+                    "version": row["ver"] if row else None,
+                }
     except Exception as exc:
-        app_info = {"ok": False, "error": type(exc).__name__}
+        app_info = {"ok": False, "engine": APP_DB_TYPE, "error": type(exc).__name__}
 
     try:
         with source_db_cursor() as cursor:
@@ -287,20 +415,30 @@ def _seed_default_config(cursor: DictCursor) -> None:
         ),
     ]
 
+    insert_prefix = "INSERT OR IGNORE" if APP_DB_TYPE == "sqlite" else "INSERT IGNORE"
     for key, val, desc in defaults:
         cursor.execute(
-            """
-            INSERT IGNORE INTO `ext_config` (`config_key`, `config_value`, `description`)
+            f"""
+            {insert_prefix} INTO `ext_config` (`config_key`, `config_value`, `description`)
             VALUES (%s, %s, %s)
             """,
             (key, val, desc),
         )
 
 
+def _init_sqlite_tables(cursor: Any) -> None:
+    """Create SQLite extension tables and indexes idempotently."""
+    for stmt in _SQLITE_INIT_STATEMENTS:
+        cursor.execute(stmt)
+
+
 def init_db() -> None:
     """Initialize and migrate extension tables without touching `hq_wy_special_records`."""
     with db_cursor(commit=True) as cursor:
-        _migrate_ext_info(cursor)
-        cursor.execute(_CREATE_EXT_ROOM_STATUS_SQL)
-        cursor.execute(_CREATE_EXT_CONFIG_SQL)
+        if APP_DB_TYPE == "sqlite":
+            _init_sqlite_tables(cursor)
+        else:
+            _migrate_ext_info(cursor)
+            cursor.execute(_CREATE_EXT_ROOM_STATUS_SQL)
+            cursor.execute(_CREATE_EXT_CONFIG_SQL)
         _seed_default_config(cursor)

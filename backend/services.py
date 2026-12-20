@@ -10,7 +10,7 @@ from typing import Any
 from fastapi import HTTPException, status
 
 from backend.auth import hash_password, verify_password
-from backend.config import SOURCE_TABLE_NAME
+from backend.config import APP_DB_TYPE, SOURCE_TABLE_NAME
 from backend.db import db_cursor, get_source_now, source_db_cursor
 from backend.parser import (
     normalize_room_name,
@@ -43,6 +43,23 @@ def _fmt_date(val: Any) -> str | None:
     return str(val)[:10]
 
 
+def _parse_dt(val: Any) -> datetime | None:
+    """Parse datetime or ISO/SQL timestamp string into naive datetime."""
+    if val is None:
+        return None
+    if isinstance(val, datetime):
+        return val.replace(tzinfo=None)
+    if isinstance(val, date):
+        return datetime(val.year, val.month, val.day)
+    text = str(val).strip()
+    if not text:
+        return None
+    try:
+        return datetime.fromisoformat(text.replace("Z", "")).replace(tzinfo=None)
+    except ValueError:
+        return None
+
+
 def _load_all_config() -> dict[str, str]:
     with db_cursor() as cursor:
         cursor.execute("SELECT `config_key`, `config_value` FROM `ext_config`")
@@ -65,14 +82,29 @@ def get_admin_accounts() -> list[dict[str, Any]]:
 
 
 def _save_config_entry(cursor: Any, key: str, value: str) -> None:
-    cursor.execute(
-        """
-        INSERT INTO `ext_config` (`config_key`, `config_value`)
-        VALUES (%s, %s)
-        ON DUPLICATE KEY UPDATE `config_value` = VALUES(`config_value`)
-        """,
-        (key, value),
-    )
+    now_dt = datetime.now().replace(microsecond=0)
+    if APP_DB_TYPE == "sqlite":
+        cursor.execute(
+            """
+            INSERT INTO `ext_config` (`config_key`, `config_value`, `modify_time`)
+            VALUES (%s, %s, %s)
+            ON CONFLICT(`config_key`) DO UPDATE SET
+              `config_value` = excluded.`config_value`,
+              `modify_time` = excluded.`modify_time`
+            """,
+            (key, value, now_dt),
+        )
+    else:
+        cursor.execute(
+            """
+            INSERT INTO `ext_config` (`config_key`, `config_value`, `modify_time`)
+            VALUES (%s, %s, %s)
+            ON DUPLICATE KEY UPDATE
+              `config_value` = VALUES(`config_value`),
+              `modify_time` = VALUES(`modify_time`)
+            """,
+            (key, value, now_dt),
+        )
 
 
 def _resolve_enable_date(cfg: dict[str, str]) -> tuple[date, str, str, str]:
@@ -143,9 +175,10 @@ def _is_record_cleared(record: dict[str, Any], cleared_map: dict[str, dict[str, 
     cleared = cleared_map.get(norm)
     if not cleared:
         return False
-    rec_time = record.get("create_time")
-    if isinstance(rec_time, datetime) and isinstance(cleared.get("cleared_at"), datetime):
-        return rec_time <= cleared["cleared_at"]
+    rec_time = _parse_dt(record.get("create_time"))
+    cleared_time = _parse_dt(cleared.get("cleared_at"))
+    if rec_time is not None and cleared_time is not None:
+        return rec_time <= cleared_time
     return True
 
 
@@ -573,7 +606,8 @@ def save_record_rules(
                         `start_date` = %s,
                         `end_date` = %s,
                         `is_enabled` = %s,
-                        `updated_by` = %s
+                        `updated_by` = %s,
+                        `modify_time` = %s
                     WHERE `id` = %s AND `record_id` = %s
                     """,
                     (
@@ -588,6 +622,7 @@ def save_record_rules(
                         end_val,
                         int(rule.is_enabled),
                         admin_username,
+                        datetime.now().replace(microsecond=0),
                         rule.id,
                         record_id,
                     ),
@@ -692,7 +727,8 @@ def update_rule(rule_id: int, rule: RuleInput, admin_username: str) -> dict[str,
                 `start_date` = %s,
                 `end_date` = %s,
                 `is_enabled` = %s,
-                `updated_by` = %s
+                `updated_by` = %s,
+                `modify_time` = %s
             WHERE `id` = %s
             """,
             (
@@ -707,6 +743,7 @@ def update_rule(rule_id: int, rule: RuleInput, admin_username: str) -> dict[str,
                 end_val,
                 int(rule.is_enabled),
                 admin_username,
+                datetime.now().replace(microsecond=0),
                 rule_id,
             ),
         )
@@ -813,28 +850,45 @@ def clear_room(room_name: str, remark: str | None, admin_username: str) -> dict[
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="房间号无效")
 
     now_dt = get_source_now()
+    local_now = datetime.now().replace(microsecond=0)
     with db_cursor(commit=True) as cursor:
         cursor.execute(
             """
             UPDATE `ext_info`
-            SET `is_enabled` = 0, `updated_by` = %s
+            SET `is_enabled` = 0, `updated_by` = %s, `modify_time` = %s
             WHERE UPPER(TRIM(`room_name`)) = %s AND `is_enabled` = 1
             """,
-            (admin_username, room_norm),
+            (admin_username, local_now, room_norm),
         )
         disabled_count = cursor.rowcount
 
-        cursor.execute(
-            """
-            INSERT INTO `ext_room_status` (`room_name`, `cleared_at`, `cleared_by`, `remark`)
-            VALUES (%s, %s, %s, %s)
-            ON DUPLICATE KEY UPDATE
-              `cleared_at` = VALUES(`cleared_at`),
-              `cleared_by` = VALUES(`cleared_by`),
-              `remark` = VALUES(`remark`)
-            """,
-            (room_norm, now_dt, admin_username, (remark or "").strip() or "人员已离开"),
-        )
+        remark_val = (remark or "").strip() or "人员已离开"
+        if APP_DB_TYPE == "sqlite":
+            cursor.execute(
+                """
+                INSERT INTO `ext_room_status` (`room_name`, `cleared_at`, `cleared_by`, `remark`, `modify_time`)
+                VALUES (%s, %s, %s, %s, %s)
+                ON CONFLICT(`room_name`) DO UPDATE SET
+                  `cleared_at` = excluded.`cleared_at`,
+                  `cleared_by` = excluded.`cleared_by`,
+                  `remark` = excluded.`remark`,
+                  `modify_time` = excluded.`modify_time`
+                """,
+                (room_norm, now_dt, admin_username, remark_val, local_now),
+            )
+        else:
+            cursor.execute(
+                """
+                INSERT INTO `ext_room_status` (`room_name`, `cleared_at`, `cleared_by`, `remark`, `modify_time`)
+                VALUES (%s, %s, %s, %s, %s)
+                ON DUPLICATE KEY UPDATE
+                  `cleared_at` = VALUES(`cleared_at`),
+                  `cleared_by` = VALUES(`cleared_by`),
+                  `remark` = VALUES(`remark`),
+                  `modify_time` = VALUES(`modify_time`)
+                """,
+                (room_norm, now_dt, admin_username, remark_val, local_now),
+            )
 
     return {
         "room_name": room_norm,
@@ -861,12 +915,12 @@ def restore_room(
             cursor.execute(
                 """
                 UPDATE `ext_info`
-                SET `is_enabled` = 1, `updated_by` = %s
+                SET `is_enabled` = 1, `updated_by` = %s, `modify_time` = %s
                 WHERE UPPER(TRIM(`room_name`)) = %s
                   AND `is_enabled` = 0
-                  AND (`end_date` IS NULL OR `end_date` >= CURDATE())
+                  AND (`end_date` IS NULL OR `end_date` >= %s)
                 """,
-                (admin_username, room_norm),
+                (admin_username, datetime.now().replace(microsecond=0), room_norm, date.today()),
             )
             re_enabled_count = cursor.rowcount
 
