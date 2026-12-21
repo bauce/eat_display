@@ -3,11 +3,12 @@ setlocal enabledelayedexpansion
 
 cd /d "%~dp0"
 
-rem Isolate from any existing system Python installation
+rem Isolate from any existing system Python and resolve local OpenSSL/SQLite DLLs
 set "PYTHONNOUSERSITE=1"
 set "PYTHONUTF8=1"
 set "PYTHONPATH="
 set "PYTHONHOME="
+set "PATH=%~dp0.venv\Scripts;%~dp0python\DLLs;%~dp0python;%PATH%"
 
 set "PORT=8000"
 if exist ".env" (
