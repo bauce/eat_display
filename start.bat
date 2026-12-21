@@ -1,10 +1,9 @@
 @echo off
 setlocal enabledelayedexpansion
-chcp 65001 >nul
 
 cd /d "%~dp0"
 
-rem 隔离外部 Python 环境变量，优先使用当前目录的独立 .venv
+rem Isolate from any existing system Python installation
 set "PYTHONNOUSERSITE=1"
 set "PYTHONUTF8=1"
 set "PYTHONPATH="
@@ -12,39 +11,47 @@ set "PYTHONHOME="
 
 set "PORT=8000"
 if exist ".env" (
-    for /f "usebackq tokens=1,* delims==" %%A in (".env") do (
+    for /f "usebackq eol=# tokens=1,* delims==" %%A in (".env") do (
         set "K=%%A"
+        set "K=!K: =!"
         if /i "!K!"=="APP_PORT" (
-            if not "%%B"=="" set "PORT=%%B"
+            if not "%%B"=="" (
+                set "PORT=%%B"
+                set "PORT=!PORT: =!"
+            )
         )
     )
 )
 
-echo ==========================================
-echo  特殊用餐信息展示大屏服务启动中...
-echo  展示大屏: http://localhost:%PORT%/
-echo  管理后台: http://localhost:%PORT%/admin
-echo  健康检查: http://localhost:%PORT%/api/health
-echo  默认账号: admin / admin123
-echo ==========================================
+echo ============================================================
+echo  Eat Display Server Starting...
+echo  Big Screen : http://localhost:%PORT%/
+echo  Admin Page : http://localhost:%PORT%/admin
+echo  Health API : http://localhost:%PORT%/api/health
+echo  Default    : admin / admin123
+echo ============================================================
+echo.
 
 if exist ".\.venv\Scripts\python.exe" (
     ".\.venv\Scripts\python.exe" -m uvicorn backend.main:app --host 0.0.0.0 --port %PORT%
+    if errorlevel 1 pause
     goto :eof
 )
 
 where uv >nul 2>nul
 if %ERRORLEVEL%==0 (
     uv run --no-dev uvicorn backend.main:app --host 0.0.0.0 --port %PORT%
+    if errorlevel 1 pause
     goto :eof
 )
 
 where python >nul 2>nul
 if %ERRORLEVEL%==0 (
     python -m uvicorn backend.main:app --host 0.0.0.0 --port %PORT%
+    if errorlevel 1 pause
     goto :eof
 )
 
-echo [错误] 未检测到 .venv、uv 或 python，请先安装 Python 3.12 并创建虚拟环境。
+echo [ERROR] No .venv, uv, or python found. Please install Python 3.12 first.
 pause
 exit /b 1

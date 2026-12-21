@@ -10,7 +10,7 @@ from dotenv import load_dotenv
 
 BASE_DIR = Path(__file__).resolve().parent.parent
 ENV_PATH = BASE_DIR / ".env"
-load_dotenv(dotenv_path=ENV_PATH)
+load_dotenv(dotenv_path=ENV_PATH, encoding="utf-8-sig")
 
 _TABLE_NAME_RE = re.compile(r"^[A-Za-z0-9_]+$")
 
